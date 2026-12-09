@@ -37,6 +37,18 @@ cargo test --features use-system-libs
 
 This requires a `flint.pc` file visible to `pkg-config`. The system FLINT is linked dynamically. This feature also forwards `use-system-libs` to `gmp-mpfr-sys`, so the dependency graph consistently uses system FLINT, GMP, and MPFR instead of mixing a system FLINT with Rust-built GMP/MPFR libraries.
 
+## Caching bundled FLINT
+
+Bundled builds cache the FLINT archive and installed headers for reuse across Cargo projects and target directories on the same machine. On a cache hit, FLINT still runs its configuration checks for the current toolchain and GMP/MPFR libraries, then skips native compilation.
+
+- Linux and other Unix hosts: `$XDG_CACHE_HOME/flint3-sys` or `$HOME/.cache/flint3-sys`
+- macOS: `$HOME/Library/Caches/flint3-sys`
+- Windows: `%LOCALAPPDATA%\flint3-sys`
+
+Set `FLINT_SYS_CACHE` to choose another directory. Relative paths are resolved from the crate directory. An empty value or `_` disables the shared cache. You can delete the cache directory at any time to reclaim disk space.
+
+`use-system-libs` bypasses the cache. Cross-compilation and native configurations the build script cannot fingerprint build locally. Cached archives may contain debug paths from the original build directory.
+
 ## Licensing
 
 This crate is distributed under the MIT license.  

@@ -1,7 +1,8 @@
-use std::{path::PathBuf, process::Command};
+use std::{fs, path::PathBuf, process::Command};
 
 use anyhow::{Context, Result};
 
+mod cache;
 #[cfg(feature = "run-bindgen")]
 mod runbindgen;
 
@@ -79,21 +80,30 @@ impl Build {
     }
 
     fn build_flint(&self) -> Result<()> {
-        if matches!(self.link, LinkMode::SystemDynamic) {
-            self.emit_flint_metadata();
-            return Ok(());
+        if matches!(self.link, LinkMode::BundledStatic) {
+            self.build_bundled_flint()?;
         }
+        self.emit_flint_metadata();
+        Ok(())
+    }
+
+    fn build_bundled_flint(&self) -> Result<()> {
+        cache::watch_inputs();
 
         let flint_root_dir = self.out_dir.join("flint");
         let tmp_dir = self.out_dir.join("tmp");
-        std::fs::create_dir_all(&tmp_dir)
+        fs::create_dir_all(&tmp_dir)
             .context(format!("Failed to create `{}`", tmp_dir.display()))?;
 
         // FLINT does not support out-of-tree compilation, so Cargo builds a
-        // private copy under OUT_DIR.
+        // private copy under OUT_DIR. Start with clean configuration and objects.
+        if flint_root_dir.exists() {
+            fs::remove_dir_all(&flint_root_dir).context("Failed to remove old FLINT build tree")?;
+        }
         let mut cp = Command::new("cp");
         cp.arg("-Rp").arg("flint").arg(&self.out_dir);
         run(cp)?;
+        let inputs = cache::build_inputs(&flint_root_dir);
 
         if !flint_root_dir.join("configure").is_file() {
             let mut bootstrap = Command::new("sh");
@@ -105,48 +115,70 @@ impl Build {
             run(bootstrap)?;
         }
 
-        if !flint_root_dir.join("Makefile").is_file() {
-            let mut configure = Command::new("sh");
+        let mut configure = Command::new("sh");
+        configure
+            .current_dir(&flint_root_dir)
+            .env("TMPDIR", &tmp_dir)
+            .arg("./configure")
+            .arg("--prefix")
+            .arg(&self.out_dir)
+            .arg("--disable-shared");
 
+        if cfg!(feature = "gmp-mpfr-sys") {
             configure
-                .current_dir(&flint_root_dir)
-                .env("TMPDIR", &tmp_dir)
-                .arg("./configure")
-                .arg("--prefix")
-                .arg(&self.out_dir)
-                .arg("--disable-shared");
+                .arg(format!(
+                    "--with-gmp-lib={}",
+                    std::env::var("DEP_GMP_LIB_DIR")?
+                ))
+                .arg(format!(
+                    "--with-gmp-include={}",
+                    std::env::var("DEP_GMP_INCLUDE_DIR")?
+                ));
+        }
+        run(configure)?;
 
-            if cfg!(feature = "gmp-mpfr-sys") {
-                configure
-                    .arg(format!(
-                        "--with-gmp-lib={}",
-                        std::env::var("DEP_GMP_LIB_DIR")?
-                    ))
-                    .arg(format!(
-                        "--with-gmp-include={}",
-                        std::env::var("DEP_GMP_INCLUDE_DIR")?
-                    ));
+        let key = cache::build_key(inputs, &self.out_dir, &flint_root_dir, &tmp_dir);
+        let entry = key.as_deref().and_then(cache::entry_path);
+        if let Some(key) = &key {
+            if let Some(record) = cache::local_record(&self.out_dir, key) {
+                cache::publish(&self.out_dir, entry.as_deref(), &record);
+                eprintln!("Reusing bundled FLINT from OUT_DIR");
+                return cache::install_pkg_config(&flint_root_dir, &self.out_dir);
             }
-
-            run(configure)?;
+            if let Some(entry) = &entry {
+                if cache::restore(entry, &self.out_dir, key) {
+                    eprintln!("Restored bundled FLINT from cache");
+                    return cache::install_pkg_config(&flint_root_dir, &self.out_dir);
+                }
+            }
         }
 
-        if !flint_root_dir.join("libflint.a").is_file() {
-            let mut make = Command::new("make");
-            make.current_dir(&flint_root_dir);
-            make.env("TMPDIR", &tmp_dir);
-            make.env("MAKEFLAGS", std::env::var("CARGO_MAKEFLAGS").unwrap());
-            run(make)?;
+        eprintln!("Compiling bundled FLINT");
+        let mut make = Command::new("make");
+        make.current_dir(&flint_root_dir).env("TMPDIR", &tmp_dir);
+        if let Some(flags) = std::env::var_os("CARGO_MAKEFLAGS") {
+            make.env("MAKEFLAGS", flags);
         }
+        run(make)?;
 
+        let install =
+            tempfile::tempdir_in(&self.out_dir).context("Failed to stage FLINT install")?;
         let mut make_install = Command::new("make");
-        make_install.current_dir(&flint_root_dir).arg("install");
-        make_install.env("TMPDIR", &tmp_dir);
-
+        make_install
+            .current_dir(&flint_root_dir)
+            .env("TMPDIR", &tmp_dir)
+            .arg("install")
+            .arg("DESTDIR=")
+            .arg(format!("INCLUDEDIR={}/include", install.path().display()))
+            .arg(format!("LIBDIR={}/lib", install.path().display()))
+            .arg(format!("BINDIR={}/bin", install.path().display()));
         run(make_install)?;
 
-        self.emit_flint_metadata();
-
+        cache::install_artifacts(install.path(), &self.out_dir)?;
+        cache::install_pkg_config(&flint_root_dir, &self.out_dir)?;
+        if let Some(key) = key {
+            cache::remember(&self.out_dir, &key, entry.as_deref());
+        }
         Ok(())
     }
 
