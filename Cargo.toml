@@ -15,7 +15,7 @@ build = "build/main.rs"
 default = []
 run-bindgen = ["dep:bindgen", "dep:regex"]
 gmp-mpfr-sys = ["dep:gmp-mpfr-sys"]
-use-system-libs = ["dep:pkg-config"]
+use-system-libs = ["dep:pkg-config", "gmp-mpfr-sys?/use-system-libs"]
 
 [dependencies]
 gmp-mpfr-sys = { version = "1.7.1", optional = true }
@@ -24,7 +24,6 @@ libc = "0.2.186"
 [build-dependencies]
 anyhow = "1.0.98"
 bindgen = { version = "0.72.1", optional = true }
-cc = "1.2.23"
 pkg-config = { version = "0.3", optional = true }
 regex = { version = "1.11.1", default-features = false, features = ["std"], optional = true }
 sha2 = "0.10"

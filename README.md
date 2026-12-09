@@ -16,7 +16,7 @@ This crate follows FLINT's versioning, except for the patch version, which may i
 
   This feature is experimental and will probably remain so forever. The reason is that we cannot provide a stable Rust API when linking against an unknown system library. But this sometimes works, and it cuts compilation time significantly.
   
-  If `gmp-mpfr-sys` is enabled, then its own feature `gmp-mpfr-sys/use-system-libs` should also be enabled.
+  If `gmp-mpfr-sys` is enabled, its own feature `gmp-mpfr-sys/use-system-libs` is enabled as well.
 
 ## Metadata
 

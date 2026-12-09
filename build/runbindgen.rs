@@ -1,4 +1,9 @@
-use std::path::{Path, PathBuf};
+use std::{
+    fs,
+    io::{self, Write},
+    path::Path,
+    sync::atomic::{AtomicUsize, Ordering},
+};
 
 use anyhow::{Context, Result};
 
@@ -48,290 +53,214 @@ static SKIP_ITEMS: &[(&str, &[&str])] = &[
         ],
     ),
     ("mpn_mod.h", &["gr_ctx_init_mpn_mod"]),
+    // Shipped by some system FLINT builds, not by the bundled source.
+    ("secondary_zeta.h", &["acb_dirichlet_secondary_zeta"]),
 ];
 
-pub struct BindingGeneration {
-    // where to find `flint/flint.h`
-    flint_include_dir: PathBuf,
+// Temporary bindgen workaround for FLINT headers where `mpoly_void_ring_t` is
+// an array typedef over an anonymous struct. Bindgen then emits unstable
+// `_bindgen_ty_*` names in unrelated headers. Naming the struct gives bindgen a
+// stable Rust type. Remove this when upstream FLINT has the fix.
+fn patch_flint_mpoly_void_ring_type(header_dir: &Path) -> Result<()> {
+    let header = header_dir.join("mpoly_types.h");
+    let source = fs::read_to_string(&header)
+        .with_context(|| format!("Failed to read `{}`", header.display()))?;
 
-    // a folder where we copy the header files before (maybe) patching.
-    tmp_dir: tempfile::TempDir,
+    if source.contains("mpoly_void_ring_struct") {
+        return Ok(());
+    }
 
-    // Target file.
-    flint_rs: PathBuf,
+    let patched = source.replace(
+        "} mpoly_void_ring_t[1];",
+        "} mpoly_void_ring_struct;\n\ntypedef mpoly_void_ring_struct mpoly_void_ring_t[1];",
+    );
+    anyhow::ensure!(
+        patched != source,
+        "Could not find anonymous `mpoly_void_ring_t` declaration in `{}`",
+        header.display()
+    );
+
+    fs::write(&header, patched).with_context(|| format!("Failed to patch `{}`", header.display()))
 }
 
-impl BindingGeneration {
-    pub fn new(flint_include_dir: PathBuf, flint_rs: PathBuf) -> Result<Self> {
-        let tmp_dir = tempfile::tempdir()?;
-        Ok(Self {
-            flint_include_dir,
-            flint_rs,
-            tmp_dir,
-        })
-    }
+// Copy all FLINT headers to `overlay_dir`, and apply patches.
+// Returns the names of the FLINT headers that bindgen should visit, sorted.
+fn flint_headers(flint_include_dir: &Path, overlay_dir: &Path) -> Result<Vec<String>> {
+    let skip_patterns = SKIP_HEADERS
+        .iter()
+        .map(|pattern| regex::Regex::new(pattern))
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .context("Invalid SKIP_HEADERS regex")?;
 
-    // Temporary bindgen workaround for FLINT headers where `mpoly_void_ring_t` is
-    // an array typedef over an anonymous struct. Bindgen then emits unstable
-    // `_bindgen_ty_*` names in unrelated headers. Naming the struct gives bindgen a
-    // stable Rust type. Remove this when upstream FLINT has the fix.
-    fn patch_flint_mpoly_void_ring_type(&self) -> Result<()> {
-        let header = &self.tmp_dir.path().join("mpoly_types.h");
-        let source = std::fs::read_to_string(header)
-            .with_context(|| format!("Failed to read `{}`", header.display()))?;
+    let header_dir = flint_include_dir.join("flint");
+    anyhow::ensure!(
+        header_dir.join("flint.h").is_file(),
+        "Cannot find FLINT header `flint/flint.h` in `{}`",
+        flint_include_dir.display()
+    );
 
-        if source.contains("mpoly_void_ring_struct") {
-            return Ok(());
-        }
-
-        let patched = source.replace(
-            "} mpoly_void_ring_t[1];",
-            "} mpoly_void_ring_struct;\n\ntypedef mpoly_void_ring_struct mpoly_void_ring_t[1];",
-        );
-        anyhow::ensure!(
-            patched != source,
-            "Could not find anonymous `mpoly_void_ring_t` declaration in `{}`",
-            header.display()
-        );
-
-        std::fs::write(header, patched)
-            .with_context(|| format!("Failed to patch `{}`", header.display()))?;
-
-        Ok(())
-    }
-
-    // Copy all FLINT headers to self.overlay_dir, and apply patches.
-    // Returns all FLINT headers that bindgen should visit.
-    fn flint_headers(&self) -> Result<Vec<PathBuf>> {
-        let skip_patterns = SKIP_HEADERS
-            .iter()
-            .map(|pattern| regex::Regex::new(pattern))
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .context("Invalid SKIP_HEADERS regex")?;
-
-        let header_dir = &self.flint_include_dir.join("flint");
-
-        anyhow::ensure!(
-            header_dir.join("flint.h").is_file(),
-            "Cannot find FLINT header `flint/flint.h` in `{}`",
-            self.flint_include_dir.display()
-        );
-
-        let mut headers = Vec::new();
-        for entry in std::fs::read_dir(&header_dir)? {
-            let path = entry?.path();
-            if path.extension().and_then(std::ffi::OsStr::to_str) != Some("h") {
-                continue;
-            }
-
-            let Some(file_name) = path.file_name().and_then(std::ffi::OsStr::to_str) else {
-                continue;
-            };
-
-            // Copy ALL the header files
-            let overlay = self.tmp_dir.path().join(file_name);
-            println!("cargo::rerun-if-changed={}", path.display());
-            std::fs::copy(&path, &overlay)
-                .with_context(|| format!("Failed to copy `{}`", path.display()))?;
-
-            if skip_patterns.iter().any(|re| re.is_match(file_name)) {
-                continue;
-            }
-
-            // Only return the header files that bindgen should inspect
-            headers.push(overlay);
-        }
-
-        headers.sort();
-
-        self.patch_flint_mpoly_void_ring_type()?;
-
-        Ok(headers)
-    }
-
-    pub fn generate_bindings(&self) -> Result<()> {
-        use std::io::Write;
-        use std::sync::{
-            atomic::{AtomicUsize, Ordering},
-            Arc,
+    let mut headers = Vec::new();
+    for entry in fs::read_dir(&header_dir)? {
+        let path = entry?.path();
+        let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+            continue;
         };
-
-        let headers = self.flint_headers()?;
-
-        // FLINT implements many inline functions by compiling module-specific
-        // `inlines.c` files into libflint. Defining the matching `*_INLINES_C`
-        // macros tells headers to expose those functions as external
-        // declarations, so bindgen can generate Rust bindings without creating
-        // wrapper C files.
-        let inline_macro_pattern =
-            regex::Regex::new(r"(?m)^\s*#\s*ifdef\s+([A-Z0-9_]+_INLINES_C)\b")
-                .context("Invalid inline macro regex")?;
-        let mut inline_macros = Vec::new();
-        for header in &headers {
-            let source = std::fs::read_to_string(header)
-                .with_context(|| format!("Failed to read `{}`", header.display()))?;
-            inline_macros.extend(
-                inline_macro_pattern
-                    .captures_iter(&source)
-                    .map(|captures| captures[1].to_owned()),
-            );
-        }
-        inline_macros.sort();
-        inline_macros.dedup();
-
-        let _flint_rs = std::fs::File::create(&self.flint_rs)?;
-        let mut flint_rs = std::io::BufWriter::new(_flint_rs);
-
-        write!(flint_rs, "/*  automatically generated by rust-bindgen */")?;
-        let header_strings = headers
-            .iter()
-            .map(|header| {
-                let h = header.to_str().context("Non unicode header path")?;
-                Ok(h.to_owned())
-            })
-            .collect::<Result<Vec<_>>>()?;
-
-        let mut generated = std::iter::repeat_with(|| None)
-            .take(header_strings.len())
-            .collect::<Vec<Option<(String, String)>>>();
-        let next_header = Arc::new(AtomicUsize::new(0));
-        let worker_count = std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(header_strings.len());
-
-        // Bindgen is invoked once per header. This keeps each clang parse small
-        // and makes the work easy to parallelize. The final file is assembled in
-        // sorted header order, so output remains deterministic.
-        std::thread::scope(|scope| -> Result<()> {
-            let mut tasks = Vec::with_capacity(worker_count);
-            for _ in 0..worker_count {
-                let next_header = Arc::clone(&next_header);
-                let header_strings = &header_strings;
-                let inline_macros = &inline_macros;
-                tasks.push(
-                    scope.spawn(move || -> Result<Vec<(usize, String, String)>> {
-                        let mut generated = Vec::new();
-                        loop {
-                            let index = next_header.fetch_add(1, Ordering::Relaxed);
-                            let Some(h) = header_strings.get(index).cloned() else {
-                                break;
-                            };
-
-                            let header_name = Path::new(&h)
-                                .file_name()
-                                .and_then(std::ffi::OsStr::to_str)
-                                .context("Header path has no file name")?;
-
-                            let mut builder = bindgen::Builder::default()
-                                .clang_arg("-DFLINT_NOSTDARG")
-                                .disable_header_comment()
-                                .header(&h)
-                                .allowlist_file(regex::escape(&h))
-                                .allowlist_recursively(false)
-                                .blocklist_var(".*")
-                                .blocklist_function(".*_mpn.*")
-                                .blocklist_function(".*_mpz.*")
-                                .derive_default(true)
-                                .derive_copy(false)
-                                .derive_debug(false)
-                                .default_non_copy_union_style(
-                                    bindgen::NonCopyUnionStyle::ManuallyDrop,
-                                )
-                                .generate_cstr(true)
-                                .merge_extern_blocks(true)
-                                .rust_target(bindgen::RustTarget::stable(82, 0).ok().unwrap())
-                                .rust_edition(bindgen::RustEdition::Edition2021)
-                                .layout_tests(false)
-                                .formatter(bindgen::Formatter::Prettyplease);
-
-                            // FLINT instantiates the fq matrix and polynomial
-                            // APIs from `fq_{mat,poly}_templates.h`. Clang
-                            // attributes those declarations to the included
-                            // template file rather than to the public
-                            // `fq*_mat.h` / `fq*_poly.h` entry point, so the
-                            // per-header file allowlist above would otherwise
-                            // discard the complete instantiated API.
-                            if matches!(
-                                header_name,
-                                "fq_mat.h"
-                                    | "fq_nmod_mat.h"
-                                    | "fq_zech_mat.h"
-                                    | "fq_poly.h"
-                                    | "fq_nmod_poly.h"
-                                    | "fq_zech_poly.h"
-                            ) {
-                                let stem = header_name
-                                    .strip_suffix(".h")
-                                    .context("FLINT header has no .h suffix")?;
-                                builder = builder
-                                    .allowlist_function(format!("^{stem}_.*"))
-                                    // The referenced public types are emitted
-                                    // from their own headers. Avoid moving
-                                    // those declarations into this header's
-                                    // output as an incidental bindgen effect.
-                                    .allowlist_recursively(false);
-                            }
-
-                            for inline_macro in inline_macros {
-                                builder = builder.clang_arg(format!("-D{inline_macro}"));
-                            }
-
-                            for (_, items) in SKIP_ITEMS
-                                .iter()
-                                .filter(|(header, _)| *header == header_name)
-                            {
-                                for item in *items {
-                                    builder = builder.blocklist_function(format!("^{item}$"));
-                                }
-                            }
-                            let bindings = builder
-                                .generate()
-                                .context("Failed to generate FLINT type bindings")?;
-                            let stem = Path::new(&h)
-                                .file_stem()
-                                .and_then(std::ffi::OsStr::to_str)
-                                .context("Header path has no file stem")?
-                                .to_owned();
-
-                            // Each bindgen run starts anonymous names at
-                            // `_bindgen_ty_1`. Prefix them with the header stem
-                            // before concatenating all generated fragments.
-                            generated.push((
-                                index,
-                                h,
-                                bindings
-                                    .to_string()
-                                    .replace("_bindgen_", &format!("_{stem}_bindgen_")),
-                            ));
-                        }
-                        Ok(generated)
-                    }),
-                );
-            }
-
-            for task in tasks {
-                for (index, h, bindings) in task.join().expect("bindgen worker panicked")? {
-                    generated[index] = Some((h, bindings));
-                }
-            }
-            Ok(())
-        })?;
-
-        for entry in generated {
-            let (h, bindings) = entry.context("Missing generated bindings")?;
-            let file_name = std::path::Path::new(&h)
-                .file_name()
-                .and_then(std::ffi::OsStr::to_str)
-                .unwrap_or(&h);
-            write!(flint_rs, "\n\n/* {} */\n\n{}", file_name, bindings)?;
+        if !file_name.ends_with(".h") {
+            continue;
         }
 
-        println!("cargo::rerun-if-env-changed=KEEP_BINDGEN_OUTPUT");
-        if std::env::var_os("KEEP_BINDGEN_OUTPUT").is_some() {
-            std::fs::copy(&self.flint_rs, "bindgen/flint.rs")
-                .context("Failed to copy generated bindings")?;
-        }
+        // Copy ALL the header files, since the visited ones include the others.
+        println!("cargo::rerun-if-changed={}", path.display());
+        fs::copy(&path, overlay_dir.join(file_name))
+            .with_context(|| format!("Failed to copy `{}`", path.display()))?;
 
-        Ok(())
+        if !skip_patterns.iter().any(|re| re.is_match(file_name)) {
+            headers.push(file_name.to_owned());
+        }
     }
+    headers.sort();
+
+    patch_flint_mpoly_void_ring_type(overlay_dir)?;
+    Ok(headers)
+}
+
+fn bindgen_header(header_name: &str, path: &str, inline_macros: &[String]) -> Result<String> {
+    let mut builder = bindgen::Builder::default()
+        .clang_arg("-DFLINT_NOSTDARG")
+        .clang_args(inline_macros.iter().map(|name| format!("-D{name}")))
+        .disable_header_comment()
+        .header(path)
+        .allowlist_file(regex::escape(path))
+        .allowlist_recursively(false)
+        .blocklist_var(".*")
+        .blocklist_function(".*_mpn.*")
+        .blocklist_function(".*_mpz.*")
+        .derive_default(true)
+        .derive_copy(false)
+        .derive_debug(false)
+        .default_non_copy_union_style(bindgen::NonCopyUnionStyle::ManuallyDrop)
+        .generate_cstr(true)
+        .merge_extern_blocks(true)
+        .rust_target(bindgen::RustTarget::stable(82, 0).expect("valid Rust target"))
+        .rust_edition(bindgen::RustEdition::Edition2021)
+        .layout_tests(false)
+        .formatter(bindgen::Formatter::Prettyplease);
+
+    let stem = header_name
+        .strip_suffix(".h")
+        .context("FLINT header has no .h suffix")?;
+
+    // FLINT instantiates the fq matrix and polynomial APIs from
+    // `fq_{mat,poly}_templates.h`. Clang attributes those declarations to the
+    // included template file rather than to the public `fq*_mat.h` /
+    // `fq*_poly.h` entry point, so the per-header file allowlist above would
+    // otherwise discard the complete instantiated API. The referenced types are
+    // still emitted from their own headers, since allowlisting is not recursive.
+    if matches!(
+        stem,
+        "fq_mat" | "fq_nmod_mat" | "fq_zech_mat" | "fq_poly" | "fq_nmod_poly" | "fq_zech_poly"
+    ) {
+        builder = builder.allowlist_function(format!("^{stem}_.*"));
+    }
+
+    for (_, items) in SKIP_ITEMS
+        .iter()
+        .filter(|(header, _)| *header == header_name)
+    {
+        for item in *items {
+            builder = builder.blocklist_function(format!("^{item}$"));
+        }
+    }
+
+    let bindings = builder
+        .generate()
+        .with_context(|| format!("Failed to generate bindings for `{header_name}`"))?;
+
+    // Each bindgen run starts anonymous names at `_bindgen_ty_1`. Prefix them
+    // with the header stem before concatenating all generated fragments.
+    Ok(bindings
+        .to_string()
+        .replace("_bindgen_", &format!("_{stem}_bindgen_")))
+}
+
+pub fn generate_bindings(flint_include_dir: &Path, flint_rs: &Path) -> Result<()> {
+    let overlay_dir = tempfile::tempdir()?;
+    let headers = flint_headers(flint_include_dir, overlay_dir.path())?;
+    let paths = headers
+        .iter()
+        .map(|name| {
+            let path = overlay_dir.path().join(name);
+            path.to_str()
+                .map(str::to_owned)
+                .context("Non unicode header path")
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    // FLINT implements many inline functions by compiling module-specific
+    // `inlines.c` files into libflint. Defining the matching `*_INLINES_C`
+    // macros tells headers to expose those functions as external
+    // declarations, so bindgen can generate Rust bindings without creating
+    // wrapper C files.
+    let inline_macro_pattern = regex::Regex::new(r"(?m)^\s*#\s*ifdef\s+([A-Z0-9_]+_INLINES_C)\b")
+        .context("Invalid inline macro regex")?;
+    let mut inline_macros = Vec::new();
+    for path in &paths {
+        let source =
+            fs::read_to_string(path).with_context(|| format!("Failed to read `{path}`"))?;
+        inline_macros.extend(
+            inline_macro_pattern
+                .captures_iter(&source)
+                .map(|captures| captures[1].to_owned()),
+        );
+    }
+    inline_macros.sort();
+    inline_macros.dedup();
+
+    // Bindgen is invoked once per header. This keeps each clang parse small
+    // and makes the work easy to parallelize. The final file is assembled in
+    // sorted header order, so output remains deterministic.
+    let next_header = AtomicUsize::new(0);
+    let worker_count = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(headers.len());
+    let mut generated = std::thread::scope(|scope| -> Result<Vec<(usize, String)>> {
+        let workers: Vec<_> = (0..worker_count)
+            .map(|_| {
+                scope.spawn(|| -> Result<Vec<(usize, String)>> {
+                    let mut generated = Vec::new();
+                    loop {
+                        let index = next_header.fetch_add(1, Ordering::Relaxed);
+                        let Some(path) = paths.get(index) else {
+                            return Ok(generated);
+                        };
+                        generated.push((
+                            index,
+                            bindgen_header(&headers[index], path, &inline_macros)?,
+                        ));
+                    }
+                })
+            })
+            .collect();
+        let mut generated = Vec::new();
+        for worker in workers {
+            generated.extend(worker.join().expect("bindgen worker panicked")?);
+        }
+        Ok(generated)
+    })?;
+    generated.sort_unstable_by_key(|(index, _)| *index);
+
+    let mut out = io::BufWriter::new(fs::File::create(flint_rs)?);
+    write!(out, "/*  automatically generated by rust-bindgen */")?;
+    for (index, bindings) in generated {
+        write!(out, "\n\n/* {} */\n\n{}", headers[index], bindings)?;
+    }
+    out.flush()?;
+    drop(out);
+
+    println!("cargo::rerun-if-env-changed=KEEP_BINDGEN_OUTPUT");
+    if std::env::var_os("KEEP_BINDGEN_OUTPUT").is_some() {
+        fs::copy(flint_rs, "bindgen/flint.rs").context("Failed to copy generated bindings")?;
+    }
+
+    Ok(())
 }
